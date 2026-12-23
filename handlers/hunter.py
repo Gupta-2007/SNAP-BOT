@@ -70,15 +70,29 @@ async def cmd_category(message: Message, db: Database) -> None:
     await message.reply(f"✅ Hunter category set to <b>{h(label)}</b>.")
 
 
-@router.message(Command("hn", "huntnow"))
+@router.message(Command("hn", "huntnow", "find"))
 async def cmd_hunt_now(message: Message, hunter: StickerHunter) -> None:
-    status = await message.reply("🔍 <b>Hunting for fresh memes &amp; reactions...</b>")
+    parts = (message.text or "").split(maxsplit=1)
+    cmd_name = parts[0].lstrip("/").split("@")[0].lower()
+    keyword = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+
+    if cmd_name == "find" and not keyword:
+        await message.reply("ℹ️ Usage: <code>/find &lt;keyword&gt;</code> (e.g. <code>/find hera pheri</code>)")
+        return
+
+    max_send = 3 if keyword else 2
+    label = f"<b>{h(keyword)}</b>" if keyword else "fresh memes &amp; reactions"
+    status = await message.reply(f"🔍 <b>Hunting for {label}...</b>")
     try:
-        count = await hunter.run_once(max_send=2)
+        count = await hunter.run_once(
+            max_send=max_send,
+            target_chat_id=message.chat.id,
+            keyword=keyword,
+        )
         if count > 0:
-            await status.edit_text(f"✅ Sent <b>{count}</b> hunted item(s) to your private group.")
+            await status.edit_text(f"✅ Sent <b>{count}</b> hunted item(s) right here!")
         else:
-            await status.edit_text("🤷 No new qualifying items found this cycle (filters/duplicates skipped). Try again later!")
+            await status.edit_text("🤷 No new qualifying items found (filters/duplicates skipped). Try another keyword!")
     except Exception as exc:
         await status.edit_text(translate_error(exc, context="Hunter"))
 
@@ -153,7 +167,13 @@ async def cb_hunter_action(
                 src = await _download_tg_media(bot, file_id, job_dir / "src.mp4")
                 sticker_path = await studio.video_to_video_sticker(src, job_dir / "sticker.webm")
                 emoji = (await db.get_setting("default_emoji", "😎")) or "😎"
-                pack = await pack_manager.add_sticker(sticker_path, emoji=emoji, is_video=True)
+                owner_name = callback.from_user.first_name if callback.from_user else "Personal"
+                pack = await pack_manager.add_sticker(
+                    sticker_path,
+                    emoji=emoji,
+                    is_video=True,
+                    owner_first_name=owner_name,
+                )
                 await db.update_hunter_status(item_id, "added")
                 await db.increment_stat("hunter_added")
                 await db.increment_stat("stickers_created")

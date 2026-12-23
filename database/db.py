@@ -188,6 +188,14 @@ class Database:
             count,
         )
 
+    async def update_pack_type(self, short_name: str, pack_type: str) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            "UPDATE packs SET pack_type = $2 WHERE short_name = $1",
+            short_name,
+            pack_type,
+        )
+
     async def remove_pack(self, short_name: str) -> None:
         assert self.pool is not None
         await self.pool.execute("DELETE FROM packs WHERE short_name = $1", short_name)

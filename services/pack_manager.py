@@ -1,5 +1,6 @@
 import logging
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ def sanitize_short_name(raw: str, bot_username: str) -> str:
 
 
 class PackManager:
-    """Full Telegram Sticker Set API integration with PostgreSQL tracking."""
+    """Full Telegram Sticker Set API integration with mixed-format & auto-create support."""
 
     def __init__(self, bot: Bot, config: Config, db: Database) -> None:
         self.bot = bot
@@ -77,6 +78,7 @@ class PackManager:
         )
         await self.db.update_pack_count(short_name, 1)
         pack["sticker_count"] = 1
+        pack["auto_created"] = False
         return pack
 
     async def add_sticker(
@@ -85,29 +87,30 @@ class PackManager:
         emoji: str = "😎",
         is_video: bool = False,
         short_name: str | None = None,
+        owner_first_name: str = "Personal",
     ) -> dict[str, Any]:
         if short_name:
             pack = await self.db.get_pack(short_name)
         else:
             pack = await self.db.get_active_pack()
 
+        # Auto-create pack if user has no active pack yet
         if not pack:
-            raise BotUserError(
-                "📦 <b>No Active Sticker Pack</b>\n"
-                "Create one first by replying to a sticker/media with:\n"
-                "<code>/cp My Pack Name</code>"
+            safe_name = (owner_first_name or "Personal").strip()[:30]
+            title = f"{safe_name}'s Pack"
+            raw_short = f"{safe_name}_pack_{uuid.uuid4().hex[:4]}"
+            pack = await self.create_pack(
+                title=title,
+                raw_short_name=raw_short,
+                sticker_path=sticker_path,
+                emoji=emoji,
+                is_video=is_video,
             )
+            pack["auto_created"] = True
+            return pack
 
         target_name = pack["short_name"]
         fmt = "video" if is_video else "static"
-
-        if pack["pack_type"] != fmt:
-            raise BotUserError(
-                f"⚠️ <b>Pack Type Mismatch</b>\n"
-                f"Active pack <b>{pack['title']}</b> is a <code>{pack['pack_type']}</code> pack, "
-                f"but this sticker is <code>{fmt}</code>.\n"
-                f"💡 <i>Switch packs with <code>/sw</code> or create a new {fmt} pack with <code>/cp</code>.</i>"
-            )
 
         input_sticker = InputSticker(
             sticker=FSInputFile(sticker_path),
@@ -122,7 +125,11 @@ class PackManager:
             )
             sset = await self.bot.get_sticker_set(name=target_name)
             await self.db.update_pack_count(target_name, len(sset.stickers))
+            if pack["pack_type"] != fmt and pack["pack_type"] != "mixed":
+                await self.db.update_pack_type(target_name, "mixed")
+                pack["pack_type"] = "mixed"
             pack["sticker_count"] = len(sset.stickers)
+            pack["auto_created"] = False
             return pack
         except TelegramBadRequest as exc:
             raise BotUserError(translate_error(str(exc), context="Add Sticker"))
@@ -146,7 +153,10 @@ class PackManager:
             pack = await self.db.get_active_pack()
 
         if not pack:
-            raise BotUserError("📦 No active pack found. Use <code>/mp</code> to list packs or <code>/cp</code> to create one.")
+            raise BotUserError(
+                "📦 No active pack found. Save any sticker with <code>[➕ Save to Pack]</code> "
+                "or <code>/add</code> to auto-create one!"
+            )
 
         try:
             sset = await self.bot.get_sticker_set(name=pack["short_name"])
@@ -158,7 +168,7 @@ class PackManager:
                 "title": sset.title,
                 "count": count,
                 "limit": limit,
-                "type": "video" if sset.is_video else ("animated" if sset.is_animated else "static"),
+                "type": pack.get("pack_type", "mixed"),
                 "is_active": pack["is_active"],
             }
         except TelegramBadRequest as exc:

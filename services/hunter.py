@@ -135,10 +135,18 @@ class StickerHunter:
         except Exception:
             return None
 
-    async def _fetch_giphy(self, session: aiohttp.ClientSession, cat_key: str) -> list[dict[str, Any]]:
+    async def _fetch_giphy(
+        self,
+        session: aiohttp.ClientSession,
+        cat_key: str,
+        endpoint: str = "gifs",
+        keyword: str | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.config.giphy_api_key:
             return []
-        query = random.choice(HUNTER_CATEGORIES[cat_key]["giphy"])
+        query = keyword.strip() if keyword else random.choice(HUNTER_CATEGORIES[cat_key]["giphy"])
+        source_tag = "giphy_sticker" if endpoint == "stickers" else "giphy_gif"
+        source_label = "Giphy Sticker" if endpoint == "stickers" else "Giphy GIF"
         params = {
             "api_key": self.config.giphy_api_key,
             "q": query,
@@ -147,9 +155,9 @@ class StickerHunter:
             "lang": "en",
         }
         try:
-            async with session.get("https://api.giphy.com/v1/gifs/search", params=params) as resp:
+            async with session.get(f"https://api.giphy.com/v1/{endpoint}/search", params=params) as resp:
                 if resp.status == 429:
-                    logger.warning("GIPHY rate limited (429); backing off.")
+                    logger.warning("GIPHY %s rate limited (429); backing off.", endpoint)
                     self._backoff_seconds = min(3600, max(300, (self._backoff_seconds or 300) * 2))
                     return []
                 if resp.status != 200:
@@ -158,20 +166,21 @@ class StickerHunter:
                 items: list[dict[str, Any]] = []
                 for g in data.get("data", []):
                     orig = (g.get("images") or {}).get("original") or {}
-                    mp4_url = orig.get("mp4")
+                    media_url = orig.get("mp4") or orig.get("url")
                     width = int(orig.get("width") or 0)
-                    if not mp4_url or width < 320:
+                    if not media_url or width < 320:
                         continue
                     items.append({
-                        "source": "giphy",
+                        "source": source_tag,
+                        "source_label": source_label,
                         "source_id": str(g.get("id")),
                         "title": g.get("title") or query,
-                        "media_url": mp4_url,
-                        "category": cat_key,
+                        "media_url": media_url,
+                        "category": keyword or cat_key,
                     })
                 return items
         except Exception as exc:
-            logger.warning("GIPHY fetch error: %s", exc)
+            logger.warning("GIPHY %s fetch error: %s", endpoint, exc)
             return []
 
     async def _fetch_reddit(
@@ -212,6 +221,7 @@ class StickerHunter:
                         continue
                     items.append({
                         "source": "reddit",
+                        "source_label": "Reddit",
                         "source_id": str(post.get("id")),
                         "title": post.get("title") or f"r/{sub}",
                         "media_url": media_url,
@@ -222,8 +232,14 @@ class StickerHunter:
             logger.warning("Reddit fetch error on r/%s: %s", sub, exc)
             return []
 
-    async def run_once(self, max_send: int = 2) -> int:
-        """Run one hunt cycle and return number of items sent to PRIVATE_GC_ID."""
+    async def run_once(
+        self,
+        max_send: int = 2,
+        target_chat_id: int | None = None,
+        keyword: str | None = None,
+    ) -> int:
+        """Run one hunt cycle and return number of items sent to target_chat_id (or PRIVATE_GC_ID)."""
+        dest_chat_id = target_chat_id if target_chat_id is not None else self.config.private_gc_id
         selected_cat = await self.db.get_setting("hunter_category", "all")
         if selected_cat and selected_cat in HUNTER_CATEGORIES:
             cat_key = selected_cat
@@ -236,9 +252,11 @@ class StickerHunter:
 
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            candidates = await self._fetch_giphy(session, cat_key)
-            candidates.extend(await self._fetch_reddit(session, cat_key, min_upvotes))
-            random.shuffle(candidates)
+            candidates = await self._fetch_giphy(session, cat_key, endpoint="gifs", keyword=keyword)
+            candidates.extend(await self._fetch_giphy(session, cat_key, endpoint="stickers", keyword=keyword))
+            if not keyword:
+                candidates.extend(await self._fetch_reddit(session, cat_key, min_upvotes))
+                random.shuffle(candidates)
 
             for item in candidates:
                 if sent_count >= max_send:
@@ -250,7 +268,7 @@ class StickerHunter:
                 job_dir = self.config.temp_dir / f"hunt_{uuid.uuid4().hex[:8]}"
                 job_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    ext = ".gif" if item["media_url"].lower().endswith(".gif") else ".mp4"
+                    ext = ".gif" if ".gif" in item["media_url"].lower() else ".mp4"
                     local_file = job_dir / f"hunted{ext}"
                     async with session.get(item["media_url"]) as media_resp:
                         if media_resp.status != 200:
@@ -263,14 +281,14 @@ class StickerHunter:
                     probe = await self._probe_media(local_file)
                     if probe:
                         duration, width = probe
-                        if width < 320 or not (1.0 <= duration <= 10.0):
+                        if width < 320 or (duration > 0 and not (1.0 <= duration <= 10.0)):
                             continue
 
                     item_id = await self.db.record_hunter_item(
                         source=item["source"],
                         source_id=item["source_id"],
                         url_hash=url_hash,
-                        category=cat_key,
+                        category=item["category"],
                         status="sent",
                         title=item["title"][:200],
                         media_url=item["media_url"],
@@ -289,14 +307,15 @@ class StickerHunter:
                             ],
                         ]
                     )
-                    cat_label = HUNTER_CATEGORIES[cat_key]["label"]
+                    cat_label = f"Search: {keyword}" if keyword else HUNTER_CATEGORIES[cat_key]["label"]
+                    source_label = item.get("source_label", item["source"])
                     caption = (
                         f"🎯 <b>Hunted [{h(cat_label)}]</b>\n"
                         f"📌 {h(item['title'][:120])}\n"
-                        f"🌐 Source: <code>{h(item['source'])}</code>"
+                        f"🌐 Source: <code>{h(source_label)}</code>"
                     )
                     await self.bot.send_animation(
-                        chat_id=self.config.private_gc_id,
+                        chat_id=dest_chat_id,
                         animation=FSInputFile(local_file),
                         caption=caption,
                         reply_markup=kb,

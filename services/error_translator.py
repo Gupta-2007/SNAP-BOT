@@ -111,11 +111,18 @@ def translate_error(exc: Exception | str, context: str = "") -> str:
             "💡 <i>Create a new pack using <code>/cp New Pack Name</code>.</i>"
         )
 
-    if "sticker_video_nowebm" in lower or "video_long" in lower or "file is too big" in lower:
+    if "sticker_video_nowebm" in lower or "video_long" in lower or "file is too big" in lower or "sticker_video_dimensions" in lower:
         return (
             "🎞️ <b>Sticker Spec Error</b>\n"
-            "Video stickers must be VP9 <code>.webm</code>, ≤3 seconds, ≤256 KB, and max 512px.\n"
+            "Video stickers must be VP9 <code>.webm</code>, 512px on longest side, ≤3 seconds, and ≤256 KB.\n"
             "💡 <i>Try trimming to 2–3 seconds with <code>/t 0:00 0:03</code>.</i>"
+        )
+
+    if any(k in lower for k in ("peer_id_invalid", "bot was blocked by the user", "user_is_blocked", "user not found")):
+        return (
+            "💬 <b>PM Required First</b>\n"
+            "Telegram requires you to start a private chat with this bot before creating or modifying sticker packs.\n"
+            "💡 <i>Open the bot in DM and send <code>/start</code>, then try again.</i>"
         )
 
     # Fallback generic error

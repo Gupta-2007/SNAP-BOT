@@ -35,11 +35,8 @@ async def _prepare_sticker_file(
         "static_sticker": ".webp",
     }
     src = await _download_tg_media(bot, file_id, job_dir / f"src{ext_map[kind]}")
-    if kind == "static_sticker":
-        return src, False
-    if kind == "video_sticker":
-        return src, True
-    if kind == "image":
+    # Always run media through FFmpeg to guarantee Telegram dimension & size compliance
+    if kind in ("image", "static_sticker"):
         out = await studio.image_to_static_sticker(src, job_dir / "sticker.webp")
         return out, False
     out = await studio.video_to_video_sticker(src, job_dir / "sticker.webm")
@@ -115,17 +112,24 @@ async def cmd_add_to_pack(
 
     parts = (message.text or "").split(maxsplit=1)
     emoji = parts[1].strip() if len(parts) > 1 and parts[1].strip() else ((await db.get_setting("default_emoji", "😎")) or "😎")
-    status_msg = await message.reply("⏳ <b>Adding sticker to active pack...</b>")
+    owner_name = message.from_user.first_name if message.from_user else "Personal"
+    status_msg = await message.reply("⏳ <b>Adding sticker to pack...</b>")
 
     async def _job() -> None:
         job_dir = config.temp_dir / f"add_{uuid.uuid4().hex[:8]}"
         job_dir.mkdir(parents=True, exist_ok=True)
         try:
             sticker_path, is_video = await _prepare_sticker_file(bot, studio, file_id, kind, job_dir)
-            pack = await pack_manager.add_sticker(sticker_path=sticker_path, emoji=emoji, is_video=is_video)
+            pack = await pack_manager.add_sticker(
+                sticker_path=sticker_path,
+                emoji=emoji,
+                is_video=is_video,
+                owner_first_name=owner_name,
+            )
             link = f"https://t.me/addstickers/{pack['short_name']}"
+            header = "🆕 <b>Auto-Created Pack &amp; Added!</b>" if pack.get("auto_created") else "✅ <b>Added to Pack!</b>"
             await status_msg.edit_text(
-                f"✅ <b>Added to Pack!</b>\n"
+                f"{header}\n"
                 f"🏷️ <a href=\"{link}\">{h(pack['title'])}</a> (<code>{pack['sticker_count']}</code> stickers)"
             )
         except Exception as exc:

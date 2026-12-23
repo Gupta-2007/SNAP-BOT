@@ -1,7 +1,10 @@
 import asyncio
 import logging
 import os
+import textwrap
 from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
 
 from services.error_translator import BotUserError, translate_error
 from services.queue_manager import QueueManager
@@ -28,7 +31,12 @@ def build_crop_filter(crop_spec: str | None) -> str | None:
     return None
 
 
-def build_scale_filter(resize_spec: str | None, max_side: int = 512, even: bool = True) -> str:
+def build_scale_filter(
+    resize_spec: str | None,
+    max_side: int = 512,
+    even: bool = True,
+    exact_longest: bool = False,
+) -> str:
     if resize_spec:
         spec = resize_spec.strip().lower()
         if "x" in spec:
@@ -38,18 +46,29 @@ def build_scale_filter(resize_spec: str | None, max_side: int = 512, even: bool 
                 if even:
                     w = w - (w % 2)
                     h = h - (h % 2)
-                return f"scale={w}:{h}:flags=lanczos"
+                return f"scale={w}:{h}:flags=lanczos,setsar=1"
         if spec.isdigit():
             max_side = min(int(spec), 1080)
+
+    if exact_longest:
+        if even:
+            return (
+                f"scale='if(gte(iw,ih),{max_side},-2)':"
+                f"'if(gt(ih,iw),{max_side},-2)':flags=lanczos,setsar=1"
+            )
+        return (
+            f"scale='if(gte(iw,ih),{max_side},-1)':"
+            f"'if(gt(ih,iw),{max_side},-1)':flags=lanczos,setsar=1"
+        )
 
     if even:
         return (
             f"scale='if(gte(iw,ih),min({max_side},iw),-2)':"
-            f"'if(gt(ih,iw),min({max_side},ih),-2)':flags=lanczos"
+            f"'if(gt(ih,iw),min({max_side},ih),-2)':flags=lanczos,setsar=1"
         )
     return (
         f"scale='if(gte(iw,ih),min({max_side},iw),-1)':"
-        f"'if(gt(ih,iw),min({max_side},ih),-1)':flags=lanczos"
+        f"'if(gt(ih,iw),min({max_side},ih),-1)':flags=lanczos,setsar=1"
     )
 
 
@@ -136,7 +155,8 @@ class FFmpegStudio:
         crop_f = build_crop_filter(crop)
         if crop_f:
             filters_base.append(crop_f)
-        filters_base.append(build_scale_filter(resize, max_side=512, even=True))
+        # Always force exact 512px on longest side with even dimensions to prevent STICKER_VIDEO_DIMENSIONS
+        filters_base.append(build_scale_filter(resize, max_side=512, even=True, exact_longest=True))
 
         # Adaptive quality attempts to stay strictly <= 256 KB on 512MB container
         attempts = [
@@ -187,27 +207,12 @@ class FFmpegStudio:
         crop: str | None = None,
         resize: str | None = None,
     ) -> Path:
-        """Convert image to static .webp sticker (512px max side) using ImageMagick or FFmpeg."""
-        if not crop and not resize:
-            # Fast ImageMagick path
-            cmd = [
-                "convert",
-                str(input_path),
-                "-auto-orient",
-                "-resize", "512x512>",
-                "-quality", "90",
-                str(output_path),
-            ]
-            rc, _ = await self._run_cmd(cmd, timeout=45)
-            if rc == 0 and output_path.exists():
-                return output_path
-
-        # FFmpeg path (handles crop, custom resize, or ImageMagick fallback)
+        """Convert image to static .webp sticker (512px on longest side, <512 KB)."""
         filters: list[str] = []
         crop_f = build_crop_filter(crop)
         if crop_f:
             filters.append(crop_f)
-        filters.append(build_scale_filter(resize, max_side=512, even=False))
+        filters.append(build_scale_filter(resize, max_side=512, even=False, exact_longest=True))
 
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -297,4 +302,121 @@ class FFmpegStudio:
         rc, err = await self._run_cmd(cmd, timeout=90)
         if rc != 0 or not output_path.exists():
             raise BotUserError(translate_error(err or "Video transform failed", context="Transform"))
+        return output_path
+
+    @staticmethod
+    def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "C:\\Windows\\Fonts\\arialbd.ttf",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+        ]
+        for path in font_candidates:
+            if os.path.exists(path):
+                try:
+                    return ImageFont.truetype(path, size=size)
+                except Exception:
+                    pass
+        return ImageFont.load_default()
+
+    @classmethod
+    def _render_text_image(cls, text: str, bg_rgba: tuple[int, int, int, int]) -> Image.Image:
+        img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        # Rounded dark glass card background
+        draw.rounded_rectangle(
+            [(20, 20), (492, 492)],
+            radius=44,
+            fill=bg_rgba,
+            outline=(41, 121, 255, 220),
+            width=4,
+        )
+
+        clean_text = " ".join(text.strip().split())
+        if not clean_text:
+            clean_text = "..."
+
+        # Auto-fit font size & line wrapping inside 420x420 safe area
+        chosen_font = cls._load_font(36)
+        wrapped_lines: list[str] = [clean_text]
+        for font_size in (64, 54, 46, 38, 32, 26, 22):
+            font = cls._load_font(font_size)
+            chars_per_line = max(8, int(410 / (font_size * 0.56)))
+            lines = textwrap.wrap(clean_text, width=chars_per_line, break_long_words=True)
+            total_h = 0
+            max_w = 0
+            for line in lines:
+                bbox = draw.textbbox((0, 0), line, font=font, stroke_width=3)
+                max_w = max(max_w, bbox[2] - bbox[0])
+                total_h += (bbox[3] - bbox[1]) + 10
+            if max_w <= 420 and total_h <= 420:
+                chosen_font = font
+                wrapped_lines = lines
+                break
+            chosen_font = font
+            wrapped_lines = lines
+
+        line_heights: list[int] = []
+        for line in wrapped_lines:
+            bbox = draw.textbbox((0, 0), line, font=chosen_font, stroke_width=3)
+            line_heights.append((bbox[3] - bbox[1]) + 10)
+        total_h = sum(line_heights) - 10
+        y = (512 - total_h) / 2
+
+        for idx, line in enumerate(wrapped_lines):
+            bbox = draw.textbbox((0, 0), line, font=chosen_font, stroke_width=3)
+            line_w = bbox[2] - bbox[0]
+            x = (512 - line_w) / 2
+            draw.text(
+                (x, y),
+                line,
+                font=chosen_font,
+                fill=(255, 255, 255, 255),
+                stroke_width=3,
+                stroke_fill=(5, 7, 13, 255),
+            )
+            y += line_heights[idx]
+
+        return img
+
+    async def text_to_sticker(self, text: str, output_path: Path) -> Path:
+        """Render crisp auto-wrapped text onto a 512x512 .webp sticker."""
+        def _build() -> None:
+            img = self._render_text_image(text, bg_rgba=(17, 21, 34, 245))
+            img.save(output_path, format="WEBP", quality=92)
+
+        await asyncio.to_thread(_build)
+        if not output_path.exists():
+            raise BotUserError("❌ Failed to render text sticker.")
+        return output_path
+
+    async def text_to_gif(self, text: str, output_path: Path) -> Path:
+        """Render a looping animated text .mp4 GIF."""
+        png_path = output_path.with_suffix(".png")
+
+        def _build_png() -> None:
+            img = self._render_text_image(text, bg_rgba=(17, 21, 34, 255)).convert("RGB")
+            img.save(png_path, format="PNG")
+
+        await asyncio.to_thread(_build_png)
+
+        # Gentle pulse zoom animation looping over 2.5s
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1",
+            "-i", str(png_path),
+            "-t", "2.5",
+            "-an",
+            "-vf", "scale=512:512,zoompan=z='1+0.03*sin(2*PI*on/37)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=37:s=512x512:fps=15,format=yuv420p",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+        rc, err = await self._run_cmd(cmd, timeout=60)
+        if rc != 0 or not output_path.exists():
+            raise BotUserError(translate_error(err or "Text → GIF failed", context="Text → GIF"))
         return output_path
