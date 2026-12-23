@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.cookies
+cookies.txt
+
+# Temporary & Media
+/tmp
+/tmp/
+tmp/
+media_bot/
+*.mp4
+*.webm
+*.webp
+*.mp3
+*.m4a
+*.part
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
